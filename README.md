@@ -1,17 +1,20 @@
 # job-matcher
 
-Pulls software job postings (English and French searches) for Montreal, Florida, and remote
-Canada/US roles into SQLite, tags and filters them against a bilingual profile, and scores
-the survivors against your CV with a free, local keyword scorer.
+Pulls software job postings (English and French searches, plus companies' own job boards)
+for Montreal, Ottawa, Toronto, Florida, Texas, and remote Canada/US roles into SQLite, tags
+and filters them against a bilingual profile, and scores the survivors against your CV with
+a free, local keyword scorer.
 
 ## Costs
 
 | Part | Cost |
 |---|---|
 | Filtering, tagging, scoring (everything local) | Free |
-| Adzuna, trial key | Free, 25 calls total |
-| Adzuna, regular use | API Access plan, £8/month (500 calls/day, 5,000/month) |
-| LLM scoring (optional, not built) | A local model via Ollama is free; the Claude API needs prepaid credits |
+| Board discovery (Common Crawl index) | Free |
+| Company boards (Ashby, Greenhouse APIs) | Free, no key |
+| Adzuna (retired as a source), trial key | Free, 25 calls total |
+| Adzuna (retired as a source), regular use | API Access plan, £8/month (500 calls/day, 5,000/month) |
+| Reading requirements with a local model (`jm extract`) | Free: [Ollama](https://ollama.com) runs it on this computer; a model is a one-time 3-7 GB download |
 
 ## Setup
 
@@ -21,7 +24,10 @@ Requires [uv](https://docs.astral.sh/uv/). From the project root:
 uv sync
 ```
 
-Copy `.env.example` to `.env` in the project root and add your Adzuna `app_id` and `app_key`
+Company boards (`jm discover`, `jm fetch-boards`) need no key. Adzuna is retired as a
+source: its links go through an aggregator and often lead nowhere to apply, so `jm fetch`
+refuses unless you pass `--use-adzuna`. Jobs already fetched from it are kept. To use it,
+copy `.env.example` to `.env` in the project root and add your Adzuna `app_id` and `app_key`
 (developer.adzuna.com → Dashboard → API Access Details). `.env` is git-ignored.
 
 `config/` holds example settings. To use your own, copy `config/profile.example.yaml` to
@@ -31,17 +37,18 @@ edit those. `private/` is git-ignored, and the app uses a file there when it exi
 ## Usage
 
 ```bash
-uv run jm fetch --plan                          # list searches and request budget, call nothing
-uv run jm fetch -r orlando --limit 3            # one region, at most 3 API calls
-uv run jm fetch -r remote_ca -t "développeur junior"   # one exact term from the config
-uv run jm fetch                                 # every enabled region
+uv run jm fetch --plan                          # Adzuna (retired): list searches, call nothing
+uv run jm fetch --use-adzuna -r orlando --limit 3   # Adzuna anyway: one region, 3 calls
 uv run jm filter                                # tag and filter every stored job
 uv run jm cv                                    # what's extracted from your CV
 uv run jm score                                 # score passed jobs against your CV
 uv run jm list                                  # passed jobs by score, full-/part-time
+uv run jm extract --limit 5                     # a local model reads 5 passing jobs (Ollama)
 uv run jm label                                 # write private/labels.csv for you to label
 uv run jm eval                                  # compare your labels with the scorer
 uv run jm list --employment part_time           # one employment type only
+uv run jm list --links --limit 100              # each job with its full link to open
+uv run jm list --include-closed                 # also closed or stale jobs
 uv run jm list --rejected                       # ...or were rejected, with reasons
 uv run jm list --reason seniority --limit 20    # rejected for one reason
 uv run jm show 98                               # one job: text, tags + evidence, verdict
@@ -78,8 +85,10 @@ with nothing new.
 
 ## How results are labeled
 
-- **Metro**: `montreal` (including Laval, Longueuil, and other nearby cities), `orlando`,
-  `tampa`, `miami`, or `florida_other`, from Adzuna's country › state › county › city data.
+- **Metro**: `montreal` (including Laval, Longueuil, and other nearby cities), `ottawa`
+  (including Gatineau), `toronto` (the GTA); `orlando`, `tampa`, `miami`, or `florida_other`;
+  `austin`, `dallas` (Dallas–Fort Worth), `houston`, `san_antonio`, or `texas_other`. Read
+  from the source's country › state › county › city data, or its location text.
 - **Work mode**: `remote`, `hybrid`, `onsite`, or unknown, read from the title and snippet in
   English and French. Unknown means the snippet doesn't say, not that the job is on-site.
 - **Likely duplicates**: same title, company, and city are flagged with `duplicate_of`,
@@ -110,7 +119,8 @@ Every stored job is re-screened on each run, so profile changes apply to old job
 
 **Rejection reasons**: `not_software` (title matches no role family), `seniority`,
 `experience` (more than `max_years_required`), `internship`, `excluded_keyword`, `company`,
-`location` (hybrid or on-site outside the target metros), `salary` (listed salaries only,
+`location` (hybrid or on-site outside the target metros, or anywhere outside the
+`countries` setting, `[us, ca]` by default), `salary` (listed salaries only,
 never Adzuna's estimates), `clearance` (only with `mode: exclude_active`), `duplicate`.
 
 **Notes** (kept, but flagged): `experience_unknown`, `remote_unconfirmed`, `salary_estimated`,
@@ -151,7 +161,8 @@ Scores are 0-100, rebuilt on every run, and explained line by line in `jm show <
 - **Level (10-30):** entry-level title 30, 0-1 years 26, entry-level wording 22, 2 years 20,
   unstated 15, stretch title ("II") 10.
 - **Adjustments** (`ranking` in the profile config): French required +8 / asset +4,
-  a bonus per metro, clearance (obtainable 0, unclear -5, active -15,
+  a bonus per metro, remote -3 (a much larger applicant pool, so remote roles rank slightly
+  below the same role in a target area), clearance (obtainable 0, unclear -5, active -15,
   polygraph -5 more), suspicious -15. Role families are not boosted; related experience from
   your CV (e.g. tutoring for training roles) is shown but not scored.
 
@@ -181,22 +192,118 @@ reason next to the pipeline's explanation. Each disagreement is either a scorer 
 personal preference the profile doesn't capture yet. The `Scorer` interface (`scoring/base.py`) lets a local
 LLM or API scorer replace the keyword scorer later.
 
+## Reading requirements with a local model (`jm extract`)
+
+A local language model, run by [Ollama](https://ollama.com) on this computer, reads each
+passing job's full posting and records what it requires: years of experience (and whether
+a degree replaces them), an entry-level band, the level, must-have and nice-to-have
+technical skills, the degree, work authorization, and clearance. Nothing leaves the
+computer, and it costs nothing beyond the download.
+
+```bash
+ollama pull qwen3.5:9b                 # once: the default model (6.6 GB)
+uv run jm extract --limit 5            # read the 5 best-scoring jobs not read yet
+uv run jm extract --model qwen3.5:4b   # a smaller, faster model (3.3 GB)
+```
+
+Small models sometimes state things a posting never says, so every claim that could rule
+a job out comes with a quote, and the code checks it: the quote must appear in the
+posting (ignoring case, accents and punctuation) and be about that claim. A work-permit
+quote must mention citizenship, permits, visas or sponsorship, and "Bachelor's degree OR
+2+ years" counts as a degree replacing the years only when the quote names a degree, years
+and an alternative. Claims that fail are reset to "not stated" and recorded as dropped.
+In testing, this caught a clearance the model invented, a work permit inferred from the
+job's location, and "degree or equivalent experience" read backwards. Work mode, location
+and salary aren't asked: the boards already state them.
+
+Results are saved per job and model (`extractions` table) as each job finishes, so a run
+stopped with Ctrl+C resumes. A job is read again only when its posting, the model, or the
+instructions (`PROMPT_VERSION`) change. On a laptop processor without a graphics card,
+`qwen3.5:9b` took 1-2 minutes per job and `qwen3.5:4b` about 1. The results aren't used by
+the filters or the scorer yet; that comes after comparing them with hand-labeled jobs.
+
 ## Board discovery (in progress)
 
-`src/job_matcher/discovery.py` finds Greenhouse and Ashby job boards from Common Crawl's URL
-index, so the tool can read companies' public board APIs without a hand-kept company list.
-It isn't connected to the CLI yet, and only small live checks have run so far. Lever's
-robots.txt blocks Common Crawl's crawler, so Lever boards can't be discovered this way.
+`jm discover` finds Greenhouse and Ashby job boards in Common Crawl's URL index, so the
+tool can read companies' public board APIs without a hand-kept company list. It's free, but
+slow: the index is heavily rate-limited and often times out, so a full run can take hours.
+Boards are saved to the database for `jm fetch-boards` to read. Lever's robots.txt
+blocks Common Crawl's crawler, so Lever boards can't be discovered this way.
+
+```bash
+uv run jm discover --ats ashby --limit 3   # a small first run
+uv run jm discover                         # the newest crawl, both systems
+```
+
+| Option | Effect |
+|---|---|
+| `--crawls N` | How many of the newest crawls to read (default 1: one crawl alone can take days of resumed runs, since the index often times out). |
+| `--ats NAME` | Only `greenhouse` or `ashby` (repeatable). Default: both. |
+| `--limit N` | Stop after N finished queries in this run, across all crawls. |
+| `--retry-pause S` | Seconds to wait before retrying failed queries (default 300). |
 
 The index can cut a response short while still answering 200, so discovery uses small
 per-character queries, reads each until two reads agree, and splits a prefix whose reads
-never settle. A query can also stay unavailable through its retries, which currently ends
-the run.
+never settle. Each finished query is saved at once, so a stopped or interrupted run (Ctrl+C)
+resumes where it left off. A failed query is recorded and retried later, and 5 failures in a
+row stop the run.
+
+At the end, it checks boards known to exist (Ashby `onebrief`, Greenhouse `anthropic`):
+`found`, `not checked yet` (the queries that would find it haven't been confirmed), or
+`missing`, which means discovery is losing boards and the command exits with an error.
+
+## Company boards (`jm fetch-boards`)
+
+Reads every discovered board through the public Ashby and Greenhouse job-board APIs (free,
+no key) and stores the jobs worth keeping, with their **full descriptions**. Then run
+`jm filter` and `jm score` as usual.
+
+```bash
+uv run jm fetch-boards --limit 20          # a small first run
+uv run jm fetch-boards --ats ashby         # one system only
+uv run jm fetch-boards                     # every board that's due
+```
+
+| Option | Effect |
+|---|---|
+| `--ats NAME` | Only `greenhouse` or `ashby` (repeatable). Default: both. |
+| `--limit N` | Stop after reading N boards. |
+| `--refresh-days D` | Read a board again once D days have passed (default 7). |
+| `-p, --profile` | The profile whose role families and metros decide what's kept. |
+
+A board lists every job a company has, worldwide, so jobs are kept only with a
+software-related title (any role family in the profile) **and** either a target metro or
+remote work in a target country (`countries`) or an unstated one. Everything else is counted, not
+stored; the full filters still run later in `jm filter`. On Greenhouse, descriptions are
+downloaded only for kept jobs: a large board's descriptions can reach 10 MB, its plain job
+list under 500 KB.
+
+Locations are free text ("Orlando, FL", "Ontario, CAN", "Remote-Friendly, United States",
+or several places in one string, split on `|`, `;`, `/` or a capitalized `OR`), read by
+`places.py` into the same country › state › city shape Adzuna uses. Regions wholly outside
+the US and Canada ("Europe", "APAC", "LATAM") count as a non-target country; ones that
+include them ("North America", "Worldwide") leave the country unstated. A job with several
+places is filed under the most relevant: a target metro first, then remote in the US or
+Canada. The place is read again from the stored text on every `jm filter`, so parser fixes
+reach jobs fetched earlier. Ashby states each job's work mode; Greenhouse
+only says "remote" in its location text (its "Location Type" field is defined by each
+company and proved unreliable), so otherwise the mode is read from the description.
+
+Boards are read never-fetched first, then stalest first, with a pause before every request.
+Each board's result is saved as it finishes, so a stopped run resumes. A board that no
+longer exists (404, common for older crawl entries) is never tried again; one that failed
+is tried on the next run, and 5 failures in a row stop the run.
+
+A job that a board no longer lists is marked closed (all of a board's jobs when the board
+is gone), and reopened if it comes back. `jm list` hides closed jobs and any job not seen
+at its source in 10 days (`--stale-days`), which covers Adzuna jobs that haven't been
+refetched; `--include-closed` shows them. Nothing is deleted, so labels keep working.
 
 ## Limitations
 
 - Adzuna returns only a ~500-character description snippet ending in "…". Requirements
-  and work mode stated later in a posting are invisible here.
+  and work mode stated later in a posting are invisible here. Company boards don't have
+  this limit.
 - Search terms match job titles by default (`title_only: true`). With `--full-text`,
   Adzuna matches words anywhere in the full posting, which we can't see: "junior developer"
   in Orlando returned 28 jobs, only 1 of them junior. Title-only returned just that one.

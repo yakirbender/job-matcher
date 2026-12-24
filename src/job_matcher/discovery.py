@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -133,6 +133,27 @@ def latest_indexes(collinfo: list[dict[str, Any]], count: int) -> list[str]:
     return result
 
 
+COLLINFO_URL = "https://index.commoncrawl.org/collinfo.json"
+
+
+@dataclass(frozen=True)
+class Crawl:
+    """One crawl: its name, which progress is saved under, and its index address."""
+
+    id: str
+    cdx_api: str
+
+
+def latest_crawls(collinfo: list[dict[str, Any]], count: int) -> list[Crawl]:
+    """Like latest_indexes, but keeping each crawl's id with its address."""
+    return [Crawl(item["id"], item["cdx-api"]) for item in collinfo[:count]]
+
+
+# Boards known to exist. Once the queries that should find them are confirmed, a missing
+# one means discovery is losing boards.
+KNOWN_BOARDS = (BoardRef("ashby", "onebrief"), BoardRef("greenhouse", "anthropic"))
+
+
 class CdxClient:
     """Reads the Common Crawl index politely: one request at a time, with pauses.
 
@@ -193,6 +214,14 @@ class CdxClient:
             return int(response.json()["pages"])
         except (ValueError, KeyError, TypeError) as exc:
             raise CdxError(f"unreadable page count: {response.text[:100]!r}") from exc
+
+    def crawls(self, count: int) -> list[Crawl]:
+        """The `count` newest crawls."""
+        response = self._get(COLLINFO_URL, {})
+        try:
+            return latest_crawls(response.json(), count)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise CdxError(f"unreadable crawl list: {response.text[:100]!r}") from exc
 
     def pages(self, cdx_api: str, url_pattern: str) -> Iterator[list[str]]:
         """Yield each page's lines in turn, ready for boards_from_cdx_lines.
@@ -256,19 +285,23 @@ def read_until_stable(
     return QueryResult(pattern, boards, False, line_counts)
 
 
-def discover_host(
-    client: CdxClient, cdx_api: str, host: str, *, max_depth: int = 2, max_reads: int = 4
-) -> Iterator[QueryResult]:
-    """Yield a result for each prefix of a host, splitting prefixes whose reads disagree.
+def pending_patterns(
+    host: str, finished: Mapping[str, bool], max_depth: int = 2
+) -> list[str]:
+    """The patterns a host still needs, given which are finished (pattern -> confirmed).
 
-    A generator, so each result can be saved as soon as it's read. `max_depth` is the longest
-    prefix to try: with 2, "a*" can split into "aa*", "ab*", ... but no further.
+    A finished prefix whose reads never agreed opens up into longer prefixes, down to
+    `max_depth` characters: with 2, "a*" can split into "aa*", "ab*", ... but no further.
+    Working this out from saved results is what lets a stopped run resume.
     """
-    pending = prefix_patterns(host)
-    while pending:
-        pattern = pending.pop(0)
-        result = read_until_stable(client, cdx_api, pattern, max_reads=max_reads)
-        yield result
+    pending = []
+    to_check = prefix_patterns(host)
+    while to_check:
+        pattern = to_check.pop(0)
+        if pattern not in finished:
+            pending.append(pattern)
+            continue
         prefix = pattern.removeprefix(f"{host}/").removesuffix("*")
-        if not result.confirmed and len(prefix) < max_depth:
-            pending.extend(prefix_patterns(host, prefix))
+        if not finished[pattern] and len(prefix) < max_depth:
+            to_check.extend(prefix_patterns(host, prefix))
+    return pending

@@ -16,6 +16,8 @@ DEFAULT_PROFILE_PATH = personal_or_example("profile")
 
 class Seniority(BaseModel):
     exclude_title: list[str] = []
+    # Senior words that an entry-level word can't override ("Senior Support Engineer I").
+    always_senior_title: list[str] = ["senior", "sr", "sénior"]
     entry_level_title: list[str] = []
     entry_level_description: list[str] = []
     stretch_title: list[str] = []
@@ -30,6 +32,7 @@ class Exclusions(BaseModel):
 
 class Locations(BaseModel):
     metros: list[str] = []
+    countries: list[str] = ["us", "ca"]  # where remote jobs may be; others are rejected
 
 
 class Salary(BaseModel):
@@ -56,6 +59,7 @@ class Ranking(BaseModel):
     french_required: int = 8
     french_asset: int = 4
     metro: dict[str, int] = {}
+    remote: int = 0
     clearance: ClearancePoints = ClearancePoints()
     suspicious: int = -15
     relevant_experience: dict[str, list[str]] = {}

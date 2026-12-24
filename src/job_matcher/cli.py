@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
+import httpx
 import typer
 from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from job_matcher import db, labels, pipeline
+from job_matcher import db, labels, ollama, pipeline
 from job_matcher.config import DEFAULT_CONFIG_PATH, Settings, load_search_config
 from job_matcher.cv import (
     CvError,
@@ -23,9 +25,12 @@ from job_matcher.cv import (
     load_cv,
     load_vocabulary,
 )
+from job_matcher.discovery import BOARD_HOSTS, CdxClient, CdxError
+from job_matcher.pipeline import BoardReader
 from job_matcher.profile import DEFAULT_PROFILE_PATH, load_profile
 from job_matcher.scoring import KeywordScorer
 from job_matcher.sources import SourceAuthError, SourceError, build_source
+from job_matcher.sources.boards import READERS, BoardClient
 
 app = typer.Typer(no_args_is_help=True, help="Fetch, filter, and score software job postings.")
 console = Console(emoji=False)  # tag values like "secret:active" aren't emoji codes
@@ -66,14 +71,25 @@ def fetch(
     plan: Annotated[
         bool, typer.Option("--plan", help="List the searches and request budget; call nothing.")
     ] = False,
+    use_adzuna: Annotated[
+        bool, typer.Option("--use-adzuna", help="Fetch from Adzuna even though it's retired.")
+    ] = False,
 ) -> None:
-    """Pull new postings from the configured source into the database."""
+    """Pull new postings from Adzuna (retired: use jm fetch-boards) into the database."""
     try:
         cfg = load_search_config(config)
         specs = cfg.specs(regions=region, max_pages=max_pages, terms=term, title_only=title_only)
     except (ValidationError, ValueError) as exc:
         console.print(f"[red]Config error:[/red] {exc}")
         raise typer.Exit(2) from None
+
+    if not plan and not use_adzuna:
+        console.print(
+            "Adzuna is retired as a source: its links go through an aggregator and often "
+            "lead nowhere to apply. Jobs already fetched from it are kept.\n"
+            "Use [bold]jm fetch-boards[/bold] instead, or pass --use-adzuna to fetch anyway."
+        )
+        raise typer.Exit(1)
 
     if plan:
         table = Table("Region", "Country", "Where", "Term", "Match", "Pages")
@@ -229,15 +245,24 @@ def label_export(
         bool, typer.Option("--force", help="Replace an existing labels file.")
     ] = False,
 ) -> None:
-    """Write a file of scored jobs for you to label (scores hidden, order shuffled)."""
+    """Write a file of scored jobs for you to label (scores hidden, order shuffled).
+
+    Only jobs still open and seen in the last STALE_DAYS days, and not already labeled in
+    the main labels file, so the list holds jobs you could still apply to."""
     settings = Settings.from_env()
     conn = db.connect(settings.db_path)
     try:
         rows = db.scored_jobs(conn)
     finally:
         conn.close()
+    open_since = (datetime.now(UTC) - timedelta(days=STALE_DAYS)).isoformat(timespec="seconds")
+    labeled = set()
+    if labels.DEFAULT_LABELS_PATH.exists():
+        labeled = {lab.job_id for lab in labels.read_labels(labels.DEFAULT_LABELS_PATH).labels}
+    rows = [r for r in rows if r["closed_at"] is None and r["last_seen"] >= open_since
+            and r["id"] not in labeled]
     if not rows:
-        console.print("No scored jobs yet; run `jm filter` and `jm score` first.")
+        console.print("No open, unlabeled scored jobs; run `jm filter` and `jm score` first.")
         raise typer.Exit(1)
     picked = labels.sample_for_labeling(rows, count)
     try:
@@ -320,6 +345,9 @@ def label_eval(path: LabelsOption = labels.DEFAULT_LABELS_PATH) -> None:
         )
 
 
+STALE_DAYS = 10  # a job not seen at its source for longer is treated as gone
+
+
 @app.command("list")
 def list_jobs(
     rejected: Annotated[bool, typer.Option("--rejected", help="Show rejected jobs.")] = False,
@@ -332,24 +360,43 @@ def list_jobs(
         typer.Option(help="Only full_time, part_time, either, or unknown."),
     ] = None,
     limit: Annotated[int, typer.Option(min=1)] = 50,
+    links: Annotated[
+        bool, typer.Option("--links", help="One job per line with its full link, to open.")
+    ] = False,
+    stale_days: Annotated[
+        float, typer.Option(help="Hide jobs not seen at their source for this many days "
+                            "(boards are re-read every 7).")
+    ] = STALE_DAYS,
+    include_closed: Annotated[
+        bool, typer.Option("--include-closed", help="Also show closed and stale jobs.")
+    ] = False,
 ) -> None:
-    """List screened jobs, newest first, in separate full-time / part-time sections."""
+    """List screened jobs, best score first, in separate full-time / part-time sections."""
     settings = Settings.from_env()
     conn = db.connect(settings.db_path)
     try:
+        passed = not (rejected or reason)
+        open_since = None if include_closed else (
+            datetime.now(UTC) - timedelta(days=stale_days)).isoformat(timespec="seconds")
         rows = db.screened_jobs(
-            conn, passed=not (rejected or reason), reason=reason, metro=metro,
-            employment=employment, limit=limit,
+            conn, passed=passed, reason=reason, metro=metro,
+            employment=employment, open_since=open_since, limit=limit,
         )
+        hidden = db.count_hidden(conn, passed=passed, open_since=open_since) if open_since else 0
     finally:
         conn.close()
 
     show_reasons = rejected or reason is not None
     for value, title in EMPLOYMENT_SECTIONS:
         section = [r for r in rows if r["employment"] == value]
-        if section:
+        if section and links:
+            _print_links(section, f"{title} ({len(section)})")
+        elif section:
             console.print(_jobs_table(section, f"{title} ({len(section)})", show_reasons))
     console.print(f"{len(rows)} jobs shown (limit {limit}).")
+    if hidden:
+        console.print(f"{hidden} closed or stale jobs hidden (not seen at their source in "
+                      f"{stale_days:g} days); --include-closed shows them.")
 
 
 EMPLOYMENT_SECTIONS = (
@@ -358,6 +405,19 @@ EMPLOYMENT_SECTIONS = (
     ("either", "Full- or part-time"),
     ("unknown", "Employment type not stated"),
 )
+
+
+def _print_links(rows: list, title: str) -> None:
+    """Each job on one line, its link on the next. Kept out of a table, whose columns would
+    cut or wrap the link and break Ctrl+click."""
+    console.print()
+    console.print(f"[bold]{title}[/bold]")
+    for r in rows:
+        score = "-" if r["score"] is None else str(r["score"])
+        where = " · ".join(x for x in (r["metro"], r["work_mode"]) if x)
+        console.print(f"{score:>3}  #{r['id']}  {escape(r['title'])} — "
+                      f"{escape(r['company'] or 'unknown company')}  [dim]{where}[/dim]")
+        console.print(f"     [link={r['url']}]{escape(r['url'])}[/link]", soft_wrap=True)
 
 
 def _jobs_table(rows: list, title: str, show_reasons: bool) -> Table:
@@ -410,6 +470,8 @@ def show(job_id: int) -> None:
         f"work mode {row['work_mode'] or 'unknown'} | posted {row['posted_at'] or '-'}"
     )
     console.print(row["url"])
+    if row["closed_at"]:
+        console.print(f"[yellow]Closed:[/yellow] gone from its board since {row['closed_at']}.")
     console.print(f"\n{row['description']}\n")
     if result is None:
         console.print("Not screened yet; run `jm filter`.")
@@ -430,6 +492,190 @@ def show(job_id: int) -> None:
     for t in tags:
         table.add_row(t["name"], t["value"], escape(t["evidence"] or ""))
     console.print(table)
+
+
+def _index_client() -> CdxClient:
+    """The real index client. A function so tests can swap in a fake."""
+    http = httpx.Client(
+        headers={"User-Agent": "job-matcher/0.1 (personal job search)"}, timeout=120.0
+    )
+    return CdxClient(http)
+
+
+@app.command()
+def discover(
+    crawls: Annotated[
+        int, typer.Option(min=1, help="How many of the newest crawls to read.")
+    ] = 1,
+    ats: Annotated[
+        list[str] | None,
+        typer.Option(help="Only these systems (repeatable): greenhouse, ashby. Default: both."),
+    ] = None,
+    limit: Annotated[
+        int | None, typer.Option(min=1, help="Stop after this many finished queries.")
+    ] = None,
+    retry_pause: Annotated[
+        float, typer.Option(min=0, help="Seconds to wait before retrying failed queries.")
+    ] = 300.0,
+) -> None:
+    """Find Greenhouse and Ashby job boards in Common Crawl's index. Free, but slow: a
+    full run can take hours. Progress is saved after every query, so a stopped run
+    resumes where it left off."""
+    systems = set(BOARD_HOSTS.values())
+    unknown = sorted(set(ats or ()) - systems)
+    if unknown:
+        console.print(f"[red]Unknown system:[/red] {', '.join(unknown)} "
+                      f"(choose from {', '.join(sorted(systems))})")
+        raise typer.Exit(2)
+    hosts = [host for host, system in BOARD_HOSTS.items() if not ats or system in ats]
+
+    def show_query(crawl: str, pattern: str, status: str, detail: str) -> None:
+        colour = {"confirmed": "green", "unconfirmed": "yellow", "failed": "red"}[status]
+        console.print(f"{crawl}  {pattern:<32} [{colour}]{status}[/{colour}]  {escape(detail)}")
+
+    client = _index_client()
+    conn = db.connect(Settings.from_env().db_path)
+    try:
+        boards_before = db.board_count(conn)
+        chosen = client.crawls(crawls)
+        console.print(f"Reading {', '.join(c.id for c in chosen)} for {', '.join(hosts)}.")
+        results = pipeline.discover(conn, client, chosen, hosts, limit=limit,
+                                    retry_pause=retry_pause, on_query=show_query)
+    except CdxError as exc:
+        console.print(f"[red]Index error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from None
+    except KeyboardInterrupt:
+        console.print("[yellow]Interrupted.[/yellow] Finished queries are saved; "
+                      "run the command again to resume.")
+        raise typer.Exit(130) from None
+    else:
+        known = pipeline.check_known_boards(conn)
+        total = db.board_count(conn)
+    finally:
+        conn.close()
+
+    table = Table("Crawl", "Finished", "Still failing", "Stopped", title="Discovery")
+    for crawl, report in results:
+        table.add_row(crawl.id, str(report.finished), str(len(report.failed)),
+                      report.stopped_reason or "-")
+    console.print(table)
+    console.print(f"{total} boards saved, {total - boards_before} new in this run.")
+    for board, outcome in known.items():
+        colour = {"found": "green", "missing": "red"}.get(outcome, "yellow")
+        console.print(f"Known board {board.ats}:{board.token}  [{colour}]{outcome}[/{colour}]")
+    if "missing" in known.values():
+        console.print("[red]A known board is missing:[/red] discovery is losing boards.")
+        raise typer.Exit(1)
+
+
+def _board_readers() -> dict[str, BoardReader]:
+    """The real board readers, sharing one polite client. A function so tests can swap it."""
+    http = httpx.Client(
+        headers={"User-Agent": "job-matcher/0.1 (personal job search)"}, timeout=60.0
+    )
+    client = BoardClient(http)
+    return {ats: reader(client) for ats, reader in READERS.items()}
+
+
+@app.command("fetch-boards")
+def fetch_boards(
+    ats: Annotated[
+        list[str] | None,
+        typer.Option(help="Only these systems (repeatable): greenhouse, ashby. Default: both."),
+    ] = None,
+    limit: Annotated[
+        int | None, typer.Option(min=1, help="Stop after reading this many boards.")
+    ] = None,
+    refresh_days: Annotated[
+        float, typer.Option(min=0, help="Read a board again once this many days have passed.")
+    ] = 7.0,
+    profile_path: ProfileOption = DEFAULT_PROFILE_PATH,
+) -> None:
+    """Read the discovered company boards and keep software jobs in the target places.
+    Free, no key. Progress is saved after every board, so a stopped run resumes."""
+    readers = _board_readers()
+    unknown = sorted(set(ats or ()) - set(readers))
+    if unknown:
+        console.print(f"[red]Unknown system:[/red] {', '.join(unknown)} "
+                      f"(choose from {', '.join(sorted(readers))})")
+        raise typer.Exit(2)
+    if ats:
+        readers = {name: reader for name, reader in readers.items() if name in ats}
+    profile = load_profile(profile_path)
+
+    def show_board(name: str, status: str, detail: str) -> None:
+        colour = {"ok": "green", "gone": "yellow", "error": "red"}[status]
+        console.print(f"{name:<40} [{colour}]{status}[/{colour}]  {escape(detail)}")
+
+    conn = db.connect(Settings.from_env().db_path)
+    try:
+        report = pipeline.fetch_boards(conn, readers, profile, refresh_days=refresh_days,
+                                       limit=limit, on_board=show_board)
+    except KeyboardInterrupt:
+        console.print("[yellow]Interrupted.[/yellow] Finished boards are saved; "
+                      "run the command again to resume.")
+        raise typer.Exit(130) from None
+    finally:
+        conn.close()
+
+    console.print(
+        f"{report.boards} boards read ({report.gone} gone, {len(report.failed)} failed), "
+        f"{report.requests} requests. {report.jobs_listed} jobs listed, "
+        f"{report.jobs_kept} kept: [green]{report.new} new[/green], {report.updated} updated, "
+        f"{report.unchanged} unchanged; {report.closed} stored jobs closed."
+    )
+    if report.stopped_reason:
+        console.print(f"[yellow]Stopped early:[/yellow] {report.stopped_reason}")
+    if report.new or report.updated:
+        console.print("Run [bold]jm filter[/bold] and [bold]jm score[/bold] to rank them.")
+
+
+DEFAULT_EXTRACT_MODEL = "qwen3.5:9b"
+
+
+@app.command()
+def extract(
+    model: Annotated[str, typer.Option(help="Ollama model to read postings with.")] = (
+        DEFAULT_EXTRACT_MODEL),
+    limit: Annotated[
+        int | None, typer.Option(min=1, help="Stop after this many jobs.")
+    ] = None,
+    ollama_url: Annotated[
+        str, typer.Option(help="Where Ollama listens (this computer by default).")
+    ] = ollama.DEFAULT_URL,
+) -> None:
+    """Have a local model (Ollama) read each passing job's requirements. Free, offline."""
+
+    def show_job(job_id: int, title: str, status: str, detail: str) -> None:
+        colour = {"saved": "green", "too_long": "yellow", "failed": "red"}[status]
+        console.print(f"#{job_id:<5} [{colour}]{status:<8}[/{colour}] {escape(title[:45]):<45}"
+                      f"  {escape(detail)}")
+
+    conn = db.connect(Settings.from_env().db_path)
+    try:
+        with httpx.Client(timeout=600) as http:
+            client = ollama.OllamaClient(http, ollama_url)
+            report = pipeline.extract(conn, client, model, limit=limit, on_job=show_job)
+    except (ollama.OllamaUnavailable, ollama.ModelMissing) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from None
+    except KeyboardInterrupt:
+        console.print("[yellow]Interrupted.[/yellow] Finished jobs are saved; "
+                      "run the command again to resume.")
+        raise typer.Exit(130) from None
+    finally:
+        conn.close()
+
+    if report.rechecked:
+        console.print(f"Checked {report.rechecked} saved answers again with the current checks.")
+    per_job = f", {report.seconds / report.saved:.0f}s per job" if report.saved else ""
+    console.print(
+        f"{report.saved} of {report.jobs} jobs read with {model}{per_job}. "
+        f"{report.unverified} unquoted claims dropped, {len(report.too_long)} too long, "
+        f"{len(report.failed)} failed."
+    )
+    if report.stopped_reason:
+        console.print(f"[yellow]Stopped early:[/yellow] {report.stopped_reason}")
 
 
 @app.command()
